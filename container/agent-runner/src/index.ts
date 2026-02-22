@@ -410,16 +410,21 @@ async function runQuery(
   }
 
   // Create Copilot client and session
-  const client = new CopilotClient();
+  const client = new CopilotClient({
+    env: sdkEnv,
+  });
   await client.start();
 
   try {
-    // Create session with appropriate model
+    // Model can be configured via COPILOT_MODEL environment variable
+    // Defaults to "auto" for automatic model selection if not specified
+    const model = sdkEnv.COPILOT_MODEL || 'auto';
+
     const session = await client.createSession({
-      model: 'gpt-4.1', // Default model, can be configured
+      model,
       streaming: true,
-      // Note: Copilot SDK configuration may differ from Claude SDK
-      // Some options may need to be set via environment variables or config files
+      // Additional configuration can be provided via environment variables
+      // or loaded from ~/.copilot/config
     });
 
     newSessionId = session.id || sessionId;
