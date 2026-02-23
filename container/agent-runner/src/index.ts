@@ -16,7 +16,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { query, HookCallback, PreCompactHookInput, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
+import { CopilotClient } from '@github/copilot-sdk';
 import { fileURLToPath } from 'url';
 
 interface ContainerInput {
@@ -141,12 +141,12 @@ function getSessionSummary(sessionId: string, transcriptPath: string): string | 
 
 /**
  * Archive the full transcript to conversations/ before compaction.
+ * Note: Copilot SDK preCompact hook may not be available yet - this is for future compatibility
  */
-function createPreCompactHook(): HookCallback {
-  return async (input, _toolUseId, _context) => {
-    const preCompact = input as PreCompactHookInput;
-    const transcriptPath = preCompact.transcript_path;
-    const sessionId = preCompact.session_id;
+function createPreCompactHook(): any {
+  return async (input: any) => {
+    const transcriptPath = input.transcript_path;
+    const sessionId = input.session_id;
 
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
       log('No transcript found for archiving');
@@ -185,14 +185,13 @@ function createPreCompactHook(): HookCallback {
 }
 
 // Secrets to strip from Bash tool subprocess environments.
-// These are needed by claude-code for API auth but should never
-// be visible to commands Kit runs.
-const SECRET_ENV_VARS = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
+// These are needed by Copilot CLI for API auth but should never
+// be visible to commands it runs.
+const SECRET_ENV_VARS = ['GITHUB_TOKEN', 'COPILOT_TOKEN'];
 
-function createSanitizeBashHook(): HookCallback {
-  return async (input, _toolUseId, _context) => {
-    const preInput = input as PreToolUseHookInput;
-    const command = (preInput.tool_input as { command?: string })?.command;
+function createSanitizeBashHook(): any {
+  return async (input: any) => {
+    const command = input.tool_input?.command;
     if (!command) return {};
 
     const unsetPrefix = `unset ${SECRET_ENV_VARS.join(' ')} 2>/dev/null; `;
@@ -200,7 +199,7 @@ function createSanitizeBashHook(): HookCallback {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         updatedInput: {
-          ...(preInput.tool_input as Record<string, unknown>),
+          ...input.tool_input,
           command: unsetPrefix + command,
         },
       },
@@ -349,9 +348,8 @@ function waitForIpcMessage(): Promise<string | null> {
 
 /**
  * Run a single query and stream results via writeOutput.
- * Uses MessageStream (AsyncIterable) to keep isSingleUserTurn=false,
- * allowing agent teams subagents to run to completion.
- * Also pipes IPC messages into the stream during the query.
+ * Uses Copilot SDK client and session for agent interaction.
+ * Also pipes IPC messages into the session during the query.
  */
 async function runQuery(
   prompt: string,
@@ -361,25 +359,23 @@ async function runQuery(
   sdkEnv: Record<string, string | undefined>,
   resumeAt?: string,
 ): Promise<{ newSessionId?: string; lastAssistantUuid?: string; closedDuringQuery: boolean }> {
-  const stream = new MessageStream();
-  stream.push(prompt);
-
   // Poll IPC for follow-up messages and _close sentinel during the query
   let ipcPolling = true;
   let closedDuringQuery = false;
+  let pendingMessages: string[] = [];
+
   const pollIpcDuringQuery = () => {
     if (!ipcPolling) return;
     if (shouldClose()) {
       log('Close sentinel detected during query, ending stream');
       closedDuringQuery = true;
-      stream.end();
       ipcPolling = false;
       return;
     }
     const messages = drainIpcInput();
     for (const text of messages) {
       log(`Piping IPC message into active query (${text.length} chars)`);
-      stream.push(text);
+      pendingMessages.push(text);
     }
     setTimeout(pollIpcDuringQuery, IPC_POLL_MS);
   };
@@ -413,78 +409,67 @@ async function runQuery(
     log(`Additional directories: ${extraDirs.join(', ')}`);
   }
 
-  for await (const message of query({
-    prompt: stream,
-    options: {
-      cwd: '/workspace/group',
-      additionalDirectories: extraDirs.length > 0 ? extraDirs : undefined,
-      resume: sessionId,
-      resumeSessionAt: resumeAt,
-      systemPrompt: globalClaudeMd
-        ? { type: 'preset' as const, preset: 'claude_code' as const, append: globalClaudeMd }
-        : undefined,
-      allowedTools: [
-        'Bash',
-        'Read', 'Write', 'Edit', 'Glob', 'Grep',
-        'WebSearch', 'WebFetch',
-        'Task', 'TaskOutput', 'TaskStop',
-        'TeamCreate', 'TeamDelete', 'SendMessage',
-        'TodoWrite', 'ToolSearch', 'Skill',
-        'NotebookEdit',
-        'mcp__nanoclaw__*'
-      ],
-      env: sdkEnv,
-      permissionMode: 'bypassPermissions',
-      allowDangerouslySkipPermissions: true,
-      settingSources: ['project', 'user'],
-      mcpServers: {
-        nanoclaw: {
-          command: 'node',
-          args: [mcpServerPath],
-          env: {
-            NANOCLAW_CHAT_JID: containerInput.chatJid,
-            NANOCLAW_GROUP_FOLDER: containerInput.groupFolder,
-            NANOCLAW_IS_MAIN: containerInput.isMain ? '1' : '0',
-          },
-        },
-      },
-      hooks: {
-        PreCompact: [{ hooks: [createPreCompactHook()] }],
-        PreToolUse: [{ matcher: 'Bash', hooks: [createSanitizeBashHook()] }],
-      },
-    }
-  })) {
-    messageCount++;
-    const msgType = message.type === 'system' ? `system/${(message as { subtype?: string }).subtype}` : message.type;
-    log(`[msg #${messageCount}] type=${msgType}`);
+  // Create Copilot client and session
+  const client = new CopilotClient({
+    env: sdkEnv,
+  });
+  await client.start();
 
-    if (message.type === 'assistant' && 'uuid' in message) {
-      lastAssistantUuid = (message as { uuid: string }).uuid;
-    }
+  try {
+    // Model can be configured via COPILOT_MODEL environment variable
+    // Defaults to "auto" for automatic model selection if not specified
+    const model = sdkEnv.COPILOT_MODEL || 'auto';
 
-    if (message.type === 'system' && message.subtype === 'init') {
-      newSessionId = message.session_id;
-      log(`Session initialized: ${newSessionId}`);
-    }
+    const session = await client.createSession({
+      model,
+      streaming: true,
+      // Additional configuration can be provided via environment variables
+      // or loaded from ~/.copilot/config
+    });
 
-    if (message.type === 'system' && (message as { subtype?: string }).subtype === 'task_notification') {
-      const tn = message as { task_id: string; status: string; summary: string };
-      log(`Task notification: task=${tn.task_id} status=${tn.status} summary=${tn.summary}`);
-    }
+    newSessionId = session.id || sessionId;
 
-    if (message.type === 'result') {
+    // Set up event handlers for streaming responses
+    let currentResult = '';
+    session.on('assistant.message_delta', (event: any) => {
+      messageCount++;
+      currentResult += event.data.deltaContent || '';
+      log(`[msg #${messageCount}] received delta`);
+    });
+
+    session.on('session.idle', () => {
       resultCount++;
-      const textResult = 'result' in message ? (message as { result?: string }).result : null;
-      log(`Result #${resultCount}: subtype=${message.subtype}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
+      log(`Result #${resultCount}: text=${currentResult.slice(0, 200)}`);
       writeOutput({
         status: 'success',
-        result: textResult || null,
+        result: currentResult || null,
         newSessionId
       });
+      currentResult = '';
+    });
+
+    // Send initial prompt
+    await session.send({ prompt });
+
+    // Process pending messages while polling
+    while (ipcPolling || pendingMessages.length > 0) {
+      if (closedDuringQuery) break;
+
+      if (pendingMessages.length > 0) {
+        const nextMessage = pendingMessages.shift();
+        if (nextMessage) {
+          await session.send({ prompt: nextMessage });
+        }
+      }
+
+      await new Promise(resolve => setTimeout(resolve, IPC_POLL_MS));
     }
+
+  } finally {
+    ipcPolling = false;
+    await client.stop();
   }
 
-  ipcPolling = false;
   log(`Query done. Messages: ${messageCount}, results: ${resultCount}, lastAssistantUuid: ${lastAssistantUuid || 'none'}, closedDuringQuery: ${closedDuringQuery}`);
   return { newSessionId, lastAssistantUuid, closedDuringQuery };
 }
